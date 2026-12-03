@@ -6,6 +6,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from io import BytesIO
+from math import log10
 import re
 import time
 from urllib.error import HTTPError, URLError
@@ -173,9 +174,8 @@ def clean_release_dates(series: pd.Series, months: pd.Series) -> tuple[pd.Series
     parsed = parse_yyyymmdd(text)
     result = parsed.dt.strftime("%Y%m%d").astype("string")
 
-    # 실제 202506 원본은 개봉일 100개가 Excel 날짜 일련번호입니다.
-    # 다른 달에 등장하는 83편의 개봉일과 대조해 변환 기준을 확인했습니다.
-    excel_mask = months.eq("202506") & text.str.fullmatch(r"[0-9]{5}", na=False)
+    # 5자리 숫자는 사용자가 지정한 Excel 날짜 기준으로 변환합니다.
+    excel_mask = text.str.fullmatch(r"[0-9]{5}", na=False)
     if excel_mask.any():
         serials = pd.to_numeric(text.loc[excel_mask], errors="coerce").astype("int64")
         excel_dates = pd.to_datetime(serials, unit="D", origin="1899-12-30", errors="coerce")
@@ -277,35 +277,251 @@ def show_file_report(report: pd.DataFrame) -> None:
     )
 
 
-def main() -> None:
-    st.set_page_config(page_title="월별 박스오피스 데이터 확인", page_icon="🎬", layout="wide")
-    st.title("월별 박스오피스 데이터 확인")
-    st.caption("2024년 1월부터 2026년 4월까지, 28개 월별 CSV에 실린 영화의 관객 수와 데이터 품질을 확인합니다.")
+MOVIE_KEYS = ["MOVIE_NM", "OPN_DE"]
+MOVIE_LABELS = {
+    "MOVIE_NM": "영화명", "OPN_DE": "개봉일",
+    "release_month": "개봉 연월", "first_seen": "최초 관측 연월",
+    "last_seen": "마지막 관측 연월", "first_audience": "첫 달 관객 수",
+    "final_audience": "최종 관객 수", "first_days": "첫 달 일수",
+    "observed_months": "등장 개월 수", "opening_screens": "개봉월 스크린 수",
+    "seoul_audience": "관측 서울 관객 수 합계", "sales": "관측 전국 매출액 합계",
+    "seoul_sales": "관측 서울 매출액 합계",
+    "GENRE_NM": "장르", "NLTY_NM": "국적", "GRAD_NM": "등급",
+    "DISTB_CMPNY_NM": "배급사", "MOVIE_SDIV_NM": "구분",
+    "has_opening_month": "개봉월 관측 있음",
+    "november_affected": "2025년 11월이 개봉 첫째·둘째 달",
+    "outside_window": "개봉월이 관측 범위 밖",
+}
 
+
+def movie_count(frame: pd.DataFrame) -> int:
+    return len(frame.dropna(subset=MOVIE_KEYS).drop_duplicates(MOVIE_KEYS))
+
+
+def aggregate_movies(monthly: pd.DataFrame) -> pd.DataFrame:
+    """영화명과 정제된 개봉일을 키로 삼고, 월별 관객 수를 합산합니다."""
+    valid = monthly.dropna(subset=MOVIE_KEYS).sort_values(YEAR_MONTH, kind="stable")
+    if valid.duplicated(MOVIE_KEYS + [YEAR_MONTH]).any():
+        raise ValueError("같은 영화명·개봉일·연월의 기록이 중복되어 있습니다. 월별 원본을 확인해 주세요.")
+    grouped = valid.groupby(MOVIE_KEYS, sort=True)
+    movies = grouped.agg(
+        first_seen=(YEAR_MONTH, "min"), last_seen=(YEAR_MONTH, "max"),
+        observed_months=(YEAR_MONTH, "nunique"),
+    )
+    sums = grouped[["VIEWNG_NMPR_CO", "SEOUL_VIEWNG_NMPR_CO", "SALES_PRICE", "SEOUL_SALES_PRICE"]].sum(min_count=1)
+    movies = movies.join(sums.rename(columns={
+        "VIEWNG_NMPR_CO": "final_audience", "SEOUL_VIEWNG_NMPR_CO": "seoul_audience",
+        "SALES_PRICE": "sales", "SEOUL_SALES_PRICE": "seoul_sales",
+    }))
+    opening = valid.loc[valid[YEAR_MONTH].eq(valid["OPN_DE"].str[:6])].set_index(MOVIE_KEYS)
+    movies = movies.join(opening[["VIEWNG_NMPR_CO", "TOT_SCRN_CO"]].rename(columns={
+        "VIEWNG_NMPR_CO": "first_audience", "TOT_SCRN_CO": "opening_screens",
+    }))
+    movies["has_opening_month"] = movies.index.isin(opening.index)
+    metadata = ["GENRE_NM", "NLTY_NM", "GRAD_NM", "DISTB_CMPNY_NM", "MOVIE_SDIV_NM"]
+    # 개봉월을 우선합니다. 별도 관측 목록에만 쓰일 영화는 최초 관측 행으로 보완합니다.
+    representative = pd.concat([opening.reset_index(), valid]).drop_duplicates(MOVIE_KEYS).set_index(MOVIE_KEYS)
+    movies = movies.join(representative[metadata]).reset_index()
+    dates = parse_yyyymmdd(movies["OPN_DE"])
+    movies["release_month"] = dates.dt.strftime("%Y%m").astype("string")
+    movies["first_days"] = dates.dt.days_in_month - dates.dt.day + 1
+    movies["november_affected"] = movies["release_month"].isin(["202510", "202511"])
+    movies["outside_window"] = ~movies["release_month"].between(MONTHS[0], MONTHS[-1])
+    columns = list(MOVIE_LABELS)
+    return movies.loc[:, columns].sort_values(
+        ["final_audience", "MOVIE_NM", "OPN_DE"], ascending=[False, True, True], kind="stable"
+    ).reset_index(drop=True)
+
+
+def prepare_training(raw: pd.DataFrame) -> dict:
+    """요청한 순서로 행과 영화 단위의 제외 내역을 계산합니다."""
+    cleaned_all, _, _ = prepare_data(raw)
+    stages = []
+
+    def record(label, frame, removed_rows=0, removed_movies=0, converted=0, archived=0, archived_rows=0):
+        stages.append({
+            "단계": label, "제외한 행 수": removed_rows, "제외한 영화 수": removed_movies,
+            "날짜 변환 행 수": converted, "별도 보관 영화 수": archived, "별도 보관 월별 기록 수": archived_rows,
+            "남은 월별 기록 수": len(frame), "남은 영화 수": movie_count(frame),
+        })
+
+    record("원본", cleaned_all)
+    empty = raw[SOURCE_COLUMNS].isna().all(axis=1)
+    nonempty = cleaned_all.loc[~empty]
+    record("1. 완전 빈 원본 행 제거", nonempty, removed_rows=int(empty.sum()),
+           removed_movies=movie_count(cleaned_all) - movie_count(nonempty))
+    over100 = nonempty["NO"].gt(100).fillna(False)
+    top100 = nonempty.loc[~over100]
+    record("2. 순위 100 초과 제거", top100, removed_rows=int(over100.sum()),
+           removed_movies=movie_count(nonempty) - movie_count(top100))
+    _, excel_count = clean_release_dates(raw.loc[top100.index, "OPN_DE"], raw.loc[top100.index, YEAR_MONTH])
+    record("3. 엑셀 개봉일 변환", top100, converted=excel_count)
+
+    keys = pd.MultiIndex.from_frame(top100[MOVIE_KEYS])
+    april_keys = pd.MultiIndex.from_frame(top100.loc[top100[YEAR_MONTH].eq(MONTHS[-1]), MOVIE_KEYS])
+    affected = top100["OPN_DE"].str[:6].isin(["202510", "202511"])
+    exclude_november = affected & ~keys.isin(april_keys)
+    removed_november = top100.loc[exclude_november]
+    retained = top100.loc[~exclude_november]
+    record("4. 11월 영향 영화 제외·4월 관측 예외", retained,
+           removed_rows=len(removed_november), removed_movies=movie_count(removed_november))
+
+    invalid_identity = retained[MOVIE_KEYS].isna().any(axis=1)
+    valid = retained.loc[~invalid_identity]
+    if invalid_identity.any():
+        record("5. 영화명·개봉일 확인 불가 기록 제외", valid, removed_rows=int(invalid_identity.sum()))
+    movies = aggregate_movies(valid)
+    record("5. 영화별 한 행으로 통합", valid)
+    april = movies.loc[movies["last_seen"].eq(MONTHS[-1])].copy()
+    candidates = movies.loc[~movies["last_seen"].eq(MONTHS[-1])].copy()
+    excluded = []
+    november_list = aggregate_movies(removed_november)
+    excluded.append(november_list.assign(reason="2025년 11월이 개봉 첫째·둘째 달"))
+
+    def movie_stage(label, remaining, removed, archive=False):
+        remaining_keys = pd.MultiIndex.from_frame(remaining[MOVIE_KEYS])
+        remaining_rows = valid.loc[pd.MultiIndex.from_frame(valid[MOVIE_KEYS]).isin(remaining_keys)]
+        removed_rows = int(removed["observed_months"].sum())
+        record(label, remaining_rows, removed_rows=0 if archive else removed_rows,
+               removed_movies=0 if archive else len(removed), archived=len(removed) if archive else 0,
+               archived_rows=removed_rows if archive else 0)
+
+    movie_stage("5. 2026년 4월 관측 목록 보관", candidates, april, archive=True)
+    outside = candidates.loc[candidates["outside_window"]]
+    candidates = candidates.loc[~candidates["outside_window"]]
+    excluded.append(outside.assign(reason="개봉월이 202401~202604 범위 밖"))
+    movie_stage("5. 개봉월 범위 밖 영화 제외", candidates, outside)
+    late = candidates.loc[~candidates["has_opening_month"]]
+    training = candidates.loc[candidates["has_opening_month"]].copy()
+    excluded.append(late.assign(reason="개봉월보다 늦게 처음 관측"))
+    movie_stage("5. 개봉월 관측 누락 영화 제외", training, late)
+    movie_stage("6. 최종 학습표", training, training.iloc[:0])
+    return {
+        "training": training.reset_index(drop=True), "april": april.reset_index(drop=True),
+        "stages": pd.DataFrame(stages), "monthly": top100,
+        "excluded": pd.concat(excluded, ignore_index=True),
+        "invalid_identity": retained.loc[invalid_identity], "excel_count": excel_count,
+    }
+
+
+def movie_display(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.rename(columns=MOVIE_LABELS | {"reason": "제외 사유"})
+
+
+def audience_scatter(training: pd.DataFrame) -> tuple[go.Figure, pd.DataFrame, int]:
+    values = training[["first_audience", "final_audience"]].replace(
+        [float("inf"), float("-inf")], pd.NA
+    )
+    positive = values.gt(0).fillna(False).all(axis=1)
+    points = training.loc[positive].copy()
+    points["audience_ratio"] = points["final_audience"] / points["first_audience"]
+    highlighted = points.loc[points["final_audience"].gt(3_000_000)].sort_values(
+        ["audience_ratio", "final_audience", "MOVIE_NM", "OPN_DE"],
+        ascending=[False, False, True, True], kind="stable",
+    ).head(5)
+    other = points.loc[~points.index.isin(highlighted.index)]
+    hover_columns = ["MOVIE_NM", "OPN_DE", "first_days", "audience_ratio"]
+    hover = (
+        "<b>%{customdata[0]}</b><br>개봉일 %{customdata[1]}"
+        "<br>첫 달 일수 %{customdata[2]}일"
+        "<br>첫 달 관객 수 %{x:,~f}명<br>최종 관객 수 %{y:,~f}명"
+        "<br>최종 / 첫 달 %{customdata[3]:.2f}배<extra></extra>"
+    )
+    fig = go.Figure(go.Scatter(
+        x=other["first_audience"].to_list(), y=other["final_audience"].to_list(),
+        customdata=other[hover_columns].to_numpy().tolist(), hovertemplate=hover,
+        mode="markers", marker=dict(size=7, color="#8CA6AD", opacity=0.6),
+        showlegend=False,
+    ))
+    colors = ["#0072B2", "#D55E00", "#009E73", "#8B5FBF", "#B35A00"]
+    offsets = [(-95, -45), (-65, 45), (-20, -85), (70, -50), (100, 0)]
+    for (_, row), color, (ax, ay) in zip(highlighted.iterrows(), colors, offsets):
+        fig.add_trace(go.Scatter(
+            x=[row["first_audience"]], y=[row["final_audience"]],
+            customdata=[[row[column] for column in hover_columns]], hovertemplate=hover,
+            mode="markers", marker=dict(size=12, color=color, line=dict(width=1, color="white")),
+            showlegend=False,
+        ))
+        fig.add_annotation(
+            x=log10(row["first_audience"]), y=log10(row["final_audience"]),
+            text=row["MOVIE_NM"], ax=ax, ay=ay, arrowhead=0, arrowwidth=1,
+            arrowcolor=color, font=dict(size=13, color=color),
+            bgcolor="rgba(255,255,255,0.92)", borderpad=3,
+        )
+    fig.update_xaxes(title_text="첫 달 관객 수 (명 · 로그 눈금)", type="log",
+                     tickformat=",", automargin=True)
+    fig.update_yaxes(title_text="최종 관객 수 (명 · 로그 눈금)", type="log",
+                     tickformat=",", automargin=True)
+    fig.update_layout(height=560, margin=dict(l=12, r=24, t=48, b=12), hovermode="closest")
+    return fig, highlighted, int((~positive).sum())
+
+
+def show_training(result: dict) -> None:
+    training, april = result["training"], result["april"]
+    st.subheader("영화별 학습표")
+    total, median, million = st.columns(3)
+    total.metric("최종 학습표 영화 수", f"{len(training):,}편")
+    median_value = training["final_audience"].median()
+    median.metric("최종 관객 수 중앙값", "자료 없음" if pd.isna(median_value) else f"{median_value:,.1f}명")
+    million.metric("최종 관객 수 100만 명 이상", f"{int(training['final_audience'].ge(1_000_000).sum()):,}편")
+    st.caption("최종 관객 수는 순위 100 이내로 남은 월별 파일에서 해당 영화가 등장한 모든 달의 관객 수 합계입니다.")
+    st.subheader("첫 달 관객 수와 최종 관객 수")
+    scatter, highlighted, unplottable = audience_scatter(training)
+    st.caption(
+        f"학습표 {len(training):,}편 중 두 관객 수가 양수인 {len(training) - unplottable:,}편을 표시합니다. "
+        f"최종 관객 수 300만 명 초과 영화 가운데 최종 / 첫 달 관객 수 배율이 큰 {len(highlighted)}편에 이름과 색을 표시했습니다."
+    )
+    st.plotly_chart(scatter, width="stretch", config={"displaylogo": False}, key="audience_scatter")
+    if unplottable:
+        st.caption(f"관객 수가 0 이하이거나 결측인 {unplottable:,}편은 로그 산점도 표시에서 제외됩니다.")
+    st.subheader("단계별 처리 결과")
+    st.dataframe(result["stages"], hide_index=True, width="stretch")
+    st.caption(
+        "남은 영화 수는 영화명과 정제된 개봉일이 같은 기록을 한 편으로 셉니다. "
+        "4월 관측 목록을 보관한 뒤의 남은 수는 학습 후보 기준입니다."
+    )
+    st.info(
+        f"엑셀 날짜 일련번호 {result['excel_count']:,}개를 1899년 12월 30일 기준으로 변환했습니다. "
+        "2025년 11월이 개봉 첫째·둘째 달인 영화는 2025년 10월 또는 11월 개봉작으로 판정했습니다."
+    )
+    st.subheader("학습표 상위 10편")
+    preview = ["MOVIE_NM", "OPN_DE", "first_audience", "final_audience", "first_days", "observed_months", "opening_screens"]
+    st.caption("최종 관객 수가 많은 순서입니다. 첫 달 관객 수는 개봉월의 관측값이며, 첫 달 일수에는 개봉일 당일을 포함합니다.")
+    st.dataframe(movie_display(training[preview].head(10)), hide_index=True, width="stretch")
+    with st.expander("학습표 전체 보기"):
+        st.dataframe(movie_display(training), hide_index=True, width="stretch", height=480)
+    st.subheader("2026년 4월 관측 목록")
+    st.write(f"{len(april):,}편을 별도로 보관했습니다. 관측 기간의 마지막 달에 기록이 있으며, 실제 상영 지속 여부는 이 자료만으로 확정할 수 없습니다.")
+    st.caption("개봉월 범위·개봉월 관측 여부·11월 영향 여부도 함께 표시합니다. 해당 조건과 겹치는 영화도 이 목록에 보관합니다.")
+    st.dataframe(movie_display(april), hide_index=True, width="stretch", height=320)
+    with st.expander("제외 영화와 집계 기준"):
+        st.write("스크린 수는 개봉월 값, 서울 관객 수와 매출액은 관측된 모든 달의 합계입니다. 장르·국적·등급·배급사·구분은 개봉월 행을 사용합니다.")
+        st.write("4월 관측 목록에서 개봉월 기록이 없으면 첫 달 관객 수와 개봉월 스크린 수는 빈 값으로 두고, 분류 정보는 최초 관측 행을 사용합니다.")
+        st.dataframe(movie_display(result["excluded"]), hide_index=True, width="stretch", height=320)
+        if not result["invalid_identity"].empty:
+            st.write("영화명 또는 개봉일을 확인할 수 없어 집계에서 제외한 기록")
+            st.dataframe(result["invalid_identity"], hide_index=True, width="stretch")
+    a, b, c = st.columns(3)
+    for column, label, frame, filename in (
+        (a, "영화별 학습표 CSV", movie_display(training), "training_movies.csv"),
+        (b, "4월 관측 목록 CSV", movie_display(april), "april_202604_movies.csv"),
+        (c, "단계별 처리 결과 CSV", result["stages"], "preparation_stages.csv"),
+    ):
+        column.download_button(label, to_csv_bytes(frame), file_name=filename,
+                               mime="text/csv", on_click="ignore", width="stretch")
+
+
+def show_raw_view(all_raw: pd.DataFrame, files: pd.DataFrame, fetched_at: str) -> None:
+    st.caption("이 화면의 그래프와 검증 표는 원본 전체를 기준으로 합니다. 학습표의 단계별 제거 결과는 영화별 학습표 탭에서 확인할 수 있습니다.")
     with st.expander("원본 18개 열의 뜻"):
         st.dataframe(
             pd.DataFrame(COLUMN_INFO, columns=["열 이름", "뜻", "설명", "원본 값 예시"]),
             hide_index=True, width="stretch", height=380,
         )
-        st.caption("새로 붙이는 YEAR_MONTH는 파일 이름 끝에서 가져온 6자리 기준 연월입니다. 예: 202401")
-
-    controls, refresh = st.columns([4, 1])
-    with controls:
-        drop_empty = st.checkbox(
-            "완전히 빈 원본 행 제외", value=False,
-            help="원본 18개 열이 모두 빈 행만 제외합니다. 기본값은 원본의 모든 행 유지입니다.",
-        )
-    with refresh:
-        if st.button("원본 다시 불러오기", width="stretch"):
-            load_all_months.clear()
-
-    try:
-        with st.spinner("28개 CSV를 읽고 있습니다. 첫 실행에는 잠시 시간이 걸릴 수 있습니다."):
-            all_raw, files, fetched_at = load_all_months()
-    except DataLoadError as error:
-        st.error("28개 파일을 모두 읽지 못했습니다. 아래 오류를 확인하고 원본 다시 불러오기를 눌러 주세요.")
-        show_file_report(error.report)
-        st.stop()
+    drop_empty = st.checkbox(
+        "완전히 빈 원본 행 제외", value=False,
+        help="원본 검증 화면의 표시와 다운로드에 적용합니다. 학습표는 항상 빈 행과 순위 100 초과 행을 제거합니다.",
+    )
 
     empty_mask = all_raw[SOURCE_COLUMNS].isna().all(axis=1)
     raw = all_raw.loc[~empty_mask] if drop_empty else all_raw
@@ -378,7 +594,7 @@ def main() -> None:
         st.write("1. 모든 열을 문자열로 읽고, 빈 셀과 공백만 있는 셀을 빈 값으로 통일합니다.")
         st.write("2. 매출액, 관객 수, 스크린 수, 순번에서 쉼표와 공백을 제거한 뒤 숫자형으로 바꿉니다. 소수점은 보존합니다.")
         st.write("3. 개봉일은 실제로 존재하는 날짜인지 검사하고, 8자리 YYYYMMDD 문자열로 저장합니다.")
-        st.write("4. 202506의 5자리 날짜에만 확인된 엑셀 일련번호 변환을 적용합니다.")
+        st.write("4. 5자리 숫자 날짜는 1899년 12월 30일 기준 엑셀 일련번호로 변환합니다.")
         st.write("5. 같은 영화가 여러 달에 등장해도 월별 기록이므로 중복 제거하지 않습니다.")
         st.write("6. 빈 값은 0으로 채우지 않습니다. 변환 실패는 별도로 집계합니다.")
 
@@ -409,6 +625,31 @@ def main() -> None:
         "[문화빅데이터플랫폼 KOBIS 박스오피스 영화정보]"
         "(https://www.bigdata-culture.kr/bigdata/user/data_market/detail.do?id=9d00dd80-4a54-11eb-af9a-4b03f0a582d6)"
     )
+
+
+def main() -> None:
+    st.set_page_config(page_title="박스오피스 영화별 학습표", page_icon="🎬", layout="wide")
+    st.title("박스오피스 영화별 학습표")
+    st.caption("2024년 1월부터 2026년 4월까지 월별 CSV 28개를 정리합니다.")
+    if st.button("원본 다시 불러오기"):
+        load_all_months.clear()
+    try:
+        with st.spinner("28개 CSV를 읽고 있습니다."):
+            raw, files, fetched_at = load_all_months()
+    except DataLoadError as error:
+        st.error("28개 파일을 모두 읽지 못했습니다. 파일별 오류를 확인하고 다시 불러와 주세요.")
+        show_file_report(error.report)
+        st.stop()
+
+    training_tab, raw_tab = st.tabs(["영화별 학습표", "원본 검증과 월별 그래프"])
+    with training_tab:
+        try:
+            result = prepare_training(raw)
+            show_training(result)
+        except ValueError as error:
+            st.error(str(error))
+    with raw_tab:
+        show_raw_view(raw, files, fetched_at)
 
 
 if __name__ == "__main__":
