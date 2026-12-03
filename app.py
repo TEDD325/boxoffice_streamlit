@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 
@@ -160,16 +161,21 @@ def clean_numeric(series: pd.Series) -> pd.Series:
     return values.mask(values.isin([float("inf"), float("-inf")]))
 
 
+def parse_yyyymmdd(text: pd.Series) -> pd.Series:
+    """원문이 정확히 여덟 자리이고 달력에 있는 날짜인지 확인합니다."""
+    eight_digits = text.str.fullmatch(r"[0-9]{8}", na=False)
+    return pd.to_datetime(text.where(eight_digits), format="%Y%m%d", errors="coerce")
+
+
 def clean_release_dates(series: pd.Series, months: pd.Series) -> tuple[pd.Series, int]:
     """유효한 날짜를 검사한 뒤 최종 결과를 YYYYMMDD 문자열로 반환합니다."""
     text = series.astype("string").str.strip().str.replace(r"\.0+$", "", regex=True)
-    eight_digits = text.str.fullmatch(r"\d{8}", na=False)
-    parsed = pd.to_datetime(text.where(eight_digits), format="%Y%m%d", errors="coerce")
+    parsed = parse_yyyymmdd(text)
     result = parsed.dt.strftime("%Y%m%d").astype("string")
 
     # 실제 202506 원본은 개봉일 100개가 Excel 날짜 일련번호입니다.
     # 다른 달에 등장하는 83편의 개봉일과 대조해 변환 기준을 확인했습니다.
-    excel_mask = months.eq("202506") & text.str.fullmatch(r"\d{5}", na=False)
+    excel_mask = months.eq("202506") & text.str.fullmatch(r"[0-9]{5}", na=False)
     if excel_mask.any():
         serials = pd.to_numeric(text.loc[excel_mask], errors="coerce").astype("int64")
         excel_dates = pd.to_datetime(serials, unit="D", origin="1899-12-30", errors="coerce")
@@ -204,6 +210,62 @@ def to_csv_bytes(frame: pd.DataFrame) -> bytes:
     return frame.to_csv(index=False).encode("utf-8-sig")
 
 
+def date_quality(raw_dates: pd.Series, cleaned_dates: pd.Series) -> pd.DataFrame:
+    rows = []
+    for stage, dates in (("정제 전", raw_dates), ("정제 후", cleaned_dates)):
+        missing = int(dates.isna().sum())
+        invalid = int(parse_yyyymmdd(dates).isna().sum())
+        rows.append({
+            "개봉일 검사 시점": stage,
+            "8자리 유효 날짜가 아닌 행 (결측 포함)": invalid,
+            "날짜가 빈 행": missing,
+            "값이 있지만 유효하지 않은 행": invalid - missing,
+        })
+    return pd.DataFrame(rows)
+
+
+def monthly_tables(cleaned: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    grouped = cleaned.groupby(YEAR_MONTH, sort=True)
+    monthly = pd.DataFrame(index=pd.Index(MONTHS, name=YEAR_MONTH))
+    monthly["전국 관객 수 합계"] = grouped["VIEWNG_NMPR_CO"].sum(min_count=1)
+    monthly["국적 값 종류 수"] = grouped["NLTY_NM"].nunique(dropna=True).reindex(MONTHS, fill_value=0)
+    first = cleaned.loc[cleaned["NO"].eq(1)]
+    monthly["1위 영화"] = first.groupby(YEAR_MONTH)["MOVIE_NM"].agg(
+        lambda names: " · ".join(names.dropna().unique())
+    ).replace("", pd.NA)
+    monthly = monthly.reset_index()
+
+    hundredth = cleaned.loc[cleaned["NO"].eq(100), [YEAR_MONTH, "MOVIE_NM", "VIEWNG_NMPR_CO"]]
+    detail = monthly.merge(hundredth, on=YEAR_MONTH, how="left", validate="one_to_many")
+    detail = detail.rename(columns={
+        YEAR_MONTH: "연월", "MOVIE_NM": "100위 영화", "VIEWNG_NMPR_CO": "100위 전국 관객 수",
+    })
+    return monthly, detail[["연월", "전국 관객 수 합계", "1위 영화", "국적 값 종류 수", "100위 영화", "100위 전국 관객 수"]]
+
+
+def show_monthly_results(cleaned: pd.DataFrame) -> None:
+    monthly, detail = monthly_tables(cleaned)
+    labels = [f"{month[:4]}-{month[4:]}" for month in monthly[YEAR_MONTH]]
+    fig = go.Figure(go.Bar(
+        x=labels, y=monthly["전국 관객 수 합계"].to_list(),
+        customdata=monthly["1위 영화"].fillna("기록 없음").to_list(),
+        marker_color="#166B66",
+        hovertemplate="<b>%{x}</b><br>전국 관객 수 합계 %{y:,~f}명<br>1위 영화 %{customdata}<extra></extra>",
+    ))
+    fig.update_xaxes(title_text="연월", type="category", categoryorder="array",
+                     categoryarray=labels, nticks=12, automargin=True)
+    fig.update_yaxes(title_text="전국 관객 수 (명)", tickformat=",", rangemode="tozero", automargin=True)
+    fig.update_layout(height=370, margin=dict(l=8, r=12, t=8, b=8), bargap=0.22)
+    st.subheader("월별 전국 관객 수 합계")
+    st.caption("월별 파일에 실린 모든 순위의 전국 관객 수를 더했습니다. 막대에 마우스를 올리면 합계와 원본 순위 1위 영화가 보입니다.")
+    st.plotly_chart(fig, width="stretch", config={"displaylogo": False})
+    st.subheader("월별 국적 값 종류 수와 100위 영화")
+    st.caption("국적은 빈 값을 제외하고 서로 다른 원본 표기 수를 셉니다. 1위와 100위는 각 파일의 순위(NO)를 따릅니다. 관객 수 단위는 명입니다.")
+    st.dataframe(detail, hide_index=True, width="stretch", height=320,
+                 column_config={col: st.column_config.NumberColumn(format="localized")
+                                for col in ["전국 관객 수 합계", "100위 전국 관객 수"]})
+
+
 def show_file_report(report: pd.DataFrame) -> None:
     display = ["연월", "파일명", "원본 행 수", "완전 빈 행 수", "내용 있는 행 수"]
     if "사용 행 수" in report:
@@ -218,9 +280,9 @@ def show_file_report(report: pd.DataFrame) -> None:
 def main() -> None:
     st.set_page_config(page_title="월별 박스오피스 데이터 확인", page_icon="🎬", layout="wide")
     st.title("월별 박스오피스 데이터 확인")
-    st.caption("2024년 1월부터 2026년 4월까지, 28개 CSV의 수집 결과와 데이터 품질을 확인합니다.")
+    st.caption("2024년 1월부터 2026년 4월까지, 28개 월별 CSV에 실린 영화의 관객 수와 데이터 품질을 확인합니다.")
 
-    with st.expander("1. 원본 18개 열의 뜻", expanded=True):
+    with st.expander("원본 18개 열의 뜻"):
         st.dataframe(
             pd.DataFrame(COLUMN_INFO, columns=["열 이름", "뜻", "설명", "원본 값 예시"]),
             hide_index=True, width="stretch", height=380,
@@ -246,7 +308,7 @@ def main() -> None:
         st.stop()
 
     empty_mask = all_raw[SOURCE_COLUMNS].isna().all(axis=1)
-    raw = all_raw.loc[~empty_mask].reset_index(drop=True) if drop_empty else all_raw.copy()
+    raw = all_raw.loc[~empty_mask] if drop_empty else all_raw
     files = files.copy()
     files["사용 행 수"] = files["내용 있는 행 수"] if drop_empty else files["원본 행 수"]
     cleaned, missing_report, excel_count = prepare_data(raw)
@@ -254,7 +316,7 @@ def main() -> None:
         st.error("파일별 행 수 합계와 합친 표의 행 수가 다릅니다.")
         st.stop()
 
-    st.subheader("2. 합친 표의 크기")
+    st.subheader("합친 표의 크기")
     a, b, c, d = st.columns(4)
     a.metric("읽은 파일", f"{len(files)} / {len(MONTHS)}개")
     b.metric("합친 표의 행 수", f"{len(cleaned):,}")
@@ -262,6 +324,19 @@ def main() -> None:
     d.metric("원본의 완전 빈 행", f"{int(empty_mask.sum()):,}")
     mode = "완전히 빈 원본 행 제외" if drop_empty else "원본의 모든 행 유지"
     st.caption(f"현재 기준: {mode}. 연월순, 각 파일의 원본 행 순서를 유지합니다. 원본 조회: {fetched_at} (한국 시간)")
+
+    show_monthly_results(cleaned)
+
+    st.subheader("빈 행·순위·개봉일 검사")
+    blanks, ranks = st.columns(2)
+    blanks.metric("현재 표의 완전 빈 원본 행", f"{int(empty_mask.loc[raw.index].sum()):,}행")
+    ranks.metric("순위 100 초과", f"{int(cleaned['NO'].gt(100).sum()):,}행")
+    st.caption("빈 행은 연월을 붙이기 전 원본 18개 열이 전부 빈 행입니다. 아래 날짜 검사는 현재 표의 행을 기준으로 합니다.")
+    st.dataframe(date_quality(raw["OPN_DE"], cleaned["OPN_DE"]), hide_index=True, width="stretch")
+    st.caption(
+        "유효한 개봉일은 숫자 8자리로 적은 실제 날짜입니다. 정제 전에는 CSV의 날짜 표기를 그대로 검사하고, "
+        f"정제 후에는 2025년 6월의 엑셀 날짜 {excel_count:,}개를 YYYYMMDD로 바꾼 결과를 검사합니다."
+    )
 
     different = files.loc[files["원본 행 수"].ne(100), "연월"].tolist()
     if different:
@@ -271,15 +346,15 @@ def main() -> None:
             "순번이 100을 넘는 영화도 원본 그대로 포함합니다."
         )
 
-    st.subheader("3. 파일별 행 수")
+    st.subheader("파일별 행 수")
     show_file_report(files)
     st.caption(f"파일별 사용 행 수의 합계 {int(files['사용 행 수'].sum()):,}행 = 합친 표 {len(cleaned):,}행")
 
-    st.subheader("4. 합친 표의 앞 다섯 행")
+    st.subheader("합친 표의 앞 다섯 행")
     st.dataframe(cleaned.head(5), hide_index=True, width="stretch")
     st.caption("18개 원본 열과 YEAR_MONTH를 함께 표시합니다. 표를 가로로 이동하면 오른쪽 열을 볼 수 있습니다.")
 
-    st.subheader("5. 열별 빈 값의 비율")
+    st.subheader("열별 빈 값의 비율")
     st.caption(
         "빈 값 비율 = 정제 후 해당 열의 빈 값 수 ÷ 현재 합친 표의 행 수 × 100. "
         "공백만 있는 셀도 빈 값으로 계산하고, 0은 빈 값으로 계산하지 않습니다."
@@ -310,7 +385,7 @@ def main() -> None:
     with st.expander("합친 표 전체 보기"):
         st.dataframe(cleaned, hide_index=True, width="stretch", height=500)
 
-    st.subheader("6. 결과 내려받기")
+    st.subheader("결과 내려받기")
     suffix = "nonempty" if drop_empty else "all_rows"
     a, b, c = st.columns(3)
     a.download_button(
